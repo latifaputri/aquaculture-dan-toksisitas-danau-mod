@@ -32,11 +32,14 @@ class DeviceController extends Controller
     {
         $request->validate([
             'name' => 'required|string|max:255',
+            'device_code' => 'nullable|string|max:50|unique:devices,device_code',
             'description' => 'nullable|string',
             'location' => 'nullable|string|max:255',
         ]);
 
-        $deviceCode = 'DEV-' . strtoupper(\Illuminate\Support\Str::random(8));
+        $deviceCode = $request->filled('device_code')
+            ? strtoupper(trim($request->device_code))
+            : 'DEV-' . strtoupper(\Illuminate\Support\Str::random(8));
 
         $device = Device::create([
             'device_code' => $deviceCode,
@@ -48,117 +51,150 @@ class DeviceController extends Controller
 
         return redirect()->route('devices.show', $device->id)
                         ->with([
-                            'success' => 'Device added successfully!',
+                            'success' => 'Perangkat berhasil ditambahkan!',
                             'device_code' => $deviceCode
                         ]);
     }
 
-public function show($deviceId, Request $request)
-{
-    $device = Device::where('id', $deviceId)
-        ->select('id', 'device_code', 'name', 'location', 'description', 'user_id')
-        ->firstOrFail();
+    public function show($deviceId, Request $request)
+    {
+        $device = Device::where('id', $deviceId)
+            ->select('id', 'device_code', 'name', 'location', 'description', 'user_id')
+            ->firstOrFail();
 
-    if ($device->user_id !== Auth::id()) {
-        abort(403, 'Unauthorized');
+        if ($device->user_id !== Auth::id()) {
+            abort(403, 'Unauthorized');
+        }
+
+        // Ambil parameter filter / period (default: 24h)
+        $period = $request->input('period', $request->input('filter', '24h'));
+
+        $baseQuery = \App\Models\SensorReading::where('device_id', $device->id);
+
+        $now = Carbon::now();
+        switch ($period) {
+            case '1h':
+                $baseQuery->where('reading_time', '>=', $now->copy()->subHour());
+                $periodLabel = '1 Jam Terakhir';
+                break;
+            case '24h':
+            case 'daily':
+                $baseQuery->where('reading_time', '>=', $now->copy()->subDay());
+                $period = '24h';
+                $periodLabel = '1 Hari / 24 Jam Terakhir';
+                break;
+            case '7d':
+            case 'weekly':
+                $baseQuery->where('reading_time', '>=', $now->copy()->subDays(7));
+                $period = '7d';
+                $periodLabel = '1 Minggu / 7 Hari Terakhir';
+                break;
+            case '30d':
+            case 'monthly':
+                $baseQuery->where('reading_time', '>=', $now->copy()->subDays(30));
+                $period = '30d';
+                $periodLabel = '1 Bulan / 30 Hari Terakhir';
+                break;
+            case 'yearly':
+                $baseQuery->where('reading_time', '>=', $now->copy()->subYear());
+                $period = 'yearly';
+                $periodLabel = '1 Tahun Terakhir';
+                break;
+            case 'all':
+            default:
+                $period = 'all';
+                $periodLabel = 'Semua Waktu';
+                break;
+        }
+
+        // Ambil data untuk grafik (urutkan kronologis)
+        $chartQuery = clone $baseQuery;
+        $chartData = $chartQuery->latest('reading_time')
+            ->limit(120)
+            ->get()
+            ->sortBy('reading_time')
+            ->values();
+
+        $hasDataInPeriod = $chartData->isNotEmpty();
+
+        // Fallback jika periode spesifik kosong, tampilkan data terbaru agar grafik tetap informatif
+        if (!$hasDataInPeriod && $period !== 'all') {
+            $chartData = \App\Models\SensorReading::where('device_id', $device->id)
+                ->latest('reading_time')
+                ->take(20)
+                ->get()
+                ->sortBy('reading_time')
+                ->values();
+        }
+
+        $chartLama = $chartData;
+        $chartBaru = $chartData;
+
+        // Ambil data untuk tabel dengan pagination
+        $tableReadingLama = (clone $baseQuery)->latest('reading_time')
+            ->paginate(20)
+            ->withQueryString()
+            ->fragment('sensor-table');
+
+        $combinedReadings = $tableReadingLama;
+
+        // Data pembacaan terbaru secara absolut
+        $latestLama = \App\Models\SensorReading::where('device_id', $device->id)
+            ->latest('reading_time')
+            ->first();
+
+        $latest = $latestLama ? (object) $latestLama->toArray() : null;
+
+        $thresholds = [
+            'ph' => ['min' => 6.5, 'max' => 8.5],
+            'water_temperature' => ['min' => 20, 'max' => 30],
+            'dissolved_oxygen' => ['min' => 4, 'max' => 10],
+            'turbidity_ntu' => ['max' => 5],
+            'ec_s_m' => ['max' => 0.005],
+            'tds_ppm' => ['max' => 500],
+            'orp_mv' => ['min' => 100, 'max' => 500],
+        ];
+
+        // === NOTIFIKASI: dari pembacaan sensor terbaru ===
+        $notifications = [];
+
+        if ($latestLama) {
+            $timeStr = $latestLama->reading_time ? $latestLama->reading_time->format('d M Y H:i:s') : '';
+            if ($latestLama->ph !== null && ($latestLama->ph < $thresholds['ph']['min'] || $latestLama->ph > $thresholds['ph']['max'])) {
+                $notifications[] = "pH berada di luar batas normal ({$latestLama->ph}) pada {$timeStr}";
+            }
+            if ($latestLama->water_temperature !== null && ($latestLama->water_temperature < $thresholds['water_temperature']['min'] || $latestLama->water_temperature > $thresholds['water_temperature']['max'])) {
+                $notifications[] = "Suhu air berada di luar batas normal ({$latestLama->water_temperature}°C) pada {$timeStr}";
+            }
+            if ($latestLama->dissolved_oxygen !== null && $latestLama->dissolved_oxygen < $thresholds['dissolved_oxygen']['min']) {
+                $notifications[] = "Oksigen Terlarut rendah ({$latestLama->dissolved_oxygen} mg/L) pada {$timeStr}";
+            }
+            if ($latestLama->turbidity_ntu !== null && $latestLama->turbidity_ntu > $thresholds['turbidity_ntu']['max']) {
+                $notifications[] = "Turbidity tinggi ({$latestLama->turbidity_ntu} NTU) pada {$timeStr}";
+            }
+            if ($latestLama->ec_s_m !== null && $latestLama->ec_s_m > $thresholds['ec_s_m']['max']) {
+                $notifications[] = "Konduktivitas tinggi ({$latestLama->ec_s_m} us/m) pada {$timeStr}";
+            }
+            if ($latestLama->tds_ppm !== null && $latestLama->tds_ppm > $thresholds['tds_ppm']['max']) {
+                $notifications[] = "TDS tinggi ({$latestLama->tds_ppm} PPM) pada {$timeStr}";
+            }
+            if ($latestLama->orp_mv !== null && ($latestLama->orp_mv < $thresholds['orp_mv']['min'] || $latestLama->orp_mv > $thresholds['orp_mv']['max'])) {
+                $notifications[] = "ORP tidak ideal ({$latestLama->orp_mv} mV) pada {$timeStr}";
+            }
+        }
+
+        return view('devices.show', compact(
+            'device',
+            'combinedReadings',
+            'notifications',
+            'chartLama',
+            'chartBaru',
+            'period',
+            'periodLabel',
+            'hasDataInPeriod',
+            'latest'
+        ));
     }
-
-    $chartLama = \App\Models\SensorReading::where('device_id', $device->id)
-        ->latest('reading_time')
-        ->take(20)
-        ->get()
-        ->sortBy('reading_time')
-        ->values();
-
-    $chartBaru = $chartLama;
-
-    $tableReadingLama = \App\Models\SensorReading::where('device_id', $device->id)
-        ->latest('reading_time')
-        ->paginate(20)
-        ->withQueryString()
-        ->fragment('sensor-table');
-
-    $combinedReadings = $tableReadingLama->setCollection(
-        $tableReadingLama->getCollection()
-            ->map(function ($reading) {
-                return (object) [
-                    'reading_time' => $reading->reading_time,
-                    'env_temperature' => $reading->env_temperature,
-                    'water_temperature' => $reading->water_temperature,
-                    'ph' => $reading->ph,
-                    'dissolved_oxygen' => $reading->dissolved_oxygen,
-                    'turbidity_ntu' => $reading->turbidity_ntu,
-                    'ec_s_m' => $reading->ec_s_m,
-                    'tds_ppm' => $reading->tds_ppm,
-                    'tds_ec_mod' => $reading->tds_ec_mod ?? null,
-                    'orp_mv' => $reading->orp_mv,
-                    'risk_level' => $reading->risk_level,
-                ];
-            })
-    );
-
-    $latestLama = \App\Models\SensorReading::where('device_id', $device->id)
-        ->latest('reading_time')
-        ->first();
-
-    $latest = $latestLama ? (object) $latestLama->toArray() : null;
-
-    $thresholds = [
-        'ph' => ['min' => 6.5, 'max' => 8.5],
-        'water_temperature' => ['min' => 20, 'max' => 30],
-        'dissolved_oxygen' => ['min' => 4, 'max' => 10],
-        'turbidity_ntu' => ['max' => 5],
-        'ec_s_m' => ['max' => 0.005],
-        'tds_ppm' => ['max' => 500],
-        'orp_mv' => ['min' => 100, 'max' => 500],
-    ];
-
-    // === NOTIFIKASI: gabung dari dua sumber ===
-    $notifications = [];
-
-    // Dari pembacaan sensor terbaru saja
-    $readingsLama = \App\Models\SensorReading::where('device_id', $device->id)
-        ->orderBy('reading_time', 'desc')
-        ->limit(1)
-        ->get();
-
-    foreach ($readingsLama as $r) {
-        $timeStr = $r->reading_time->format('d M Y H:i:s');
-        if ($r->ph !== null && ($r->ph < $thresholds['ph']['min'] || $r->ph > $thresholds['ph']['max'])) {
-            $notifications[] = "pH berada di luar batas normal ({$r->ph}) pada {$timeStr}";
-        }
-        if ($r->water_temperature !== null && ($r->water_temperature < $thresholds['water_temperature']['min'] || $r->water_temperature > $thresholds['water_temperature']['max'])) {
-            $notifications[] = "Suhu air berada di luar batas normal ({$r->water_temperature}°C) pada {$timeStr}";
-        }
-        if ($r->dissolved_oxygen !== null && $r->dissolved_oxygen < $thresholds['dissolved_oxygen']['min']) {
-            $notifications[] = "Oksigen Terlarut rendah ({$r->dissolved_oxygen} mg/L) pada {$timeStr}";
-        }
-    }
-
-    foreach ($readingsLama as $r) {
-        $timeStr = $r->reading_time->format('d M Y H:i:s');
-        if ($r->turbidity_ntu !== null && $r->turbidity_ntu > $thresholds['turbidity_ntu']['max']) {
-            $notifications[] = "Turbidity tinggi ({$r->turbidity_ntu} NTU) pada {$timeStr}";
-        }
-        if ($r->ec_s_m !== null && $r->ec_s_m > $thresholds['ec_s_m']['max']) {
-            $notifications[] = "Konduktivitas tinggi ({$r->ec_s_m} us/m) pada {$timeStr}";
-        }
-        if ($r->tds_ppm !== null && $r->tds_ppm > $thresholds['tds_ppm']['max']) {
-            $notifications[] = "TDS tinggi ({$r->tds_ppm} PPM) pada {$timeStr}";
-        }
-        if ($r->orp_mv !== null && ($r->orp_mv < $thresholds['orp_mv']['min'] || $r->orp_mv > $thresholds['orp_mv']['max'])) {
-            $notifications[] = "ORP tidak ideal ({$r->orp_mv} mV) pada {$timeStr}";
-        }
-    }
-
-    return view('devices.show', compact(
-        'device',
-        'combinedReadings',
-        'notifications',
-        'chartLama',
-        'chartBaru'
-    ));
-}
 
     public function edit(Device $device)
     {
@@ -194,8 +230,8 @@ public function show($deviceId, Request $request)
 
         $device->delete();
 
-        return redirect()->route('user.dashboard')
-                        ->with('success', 'Device deleted successfully!');
+        return redirect()->route('devices.index')
+                        ->with('success', 'Perangkat berhasil dihapus!');
     }
 
     public function latestReadings(Device $device)

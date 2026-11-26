@@ -27,6 +27,13 @@
                 </span>
             </div>
 
+            @if (session('success'))
+                <div class="mb-6 px-4 py-3 rounded-xl bg-emerald-50 text-emerald-800 border border-emerald-200 text-sm flex items-center gap-2">
+                    <i class="fa-solid fa-circle-check text-emerald-600"></i>
+                    <span>{{ session('success') }}</span>
+                </div>
+            @endif
+
             {{-- Kartu daftar device --}}
             <div class="bg-white dark:bg-gray-800 rounded-2xl shadow-sm ring-1 ring-gray-100 dark:ring-gray-700 overflow-hidden">
                 <div class="flex items-center justify-between px-6 py-4 border-b border-gray-100 dark:border-gray-700">
@@ -75,10 +82,27 @@
                                             {{ $device->location ?: '—' }}
                                         </td>
                                         <td class="px-6 py-4 text-right">
-                                            <a href="{{ route('devices.show', $device) }}"
-                                               class="inline-flex items-center gap-1.5 text-cyan-600 hover:text-cyan-800 font-semibold">
-                                                <i class="fa-solid fa-eye"></i> {{ __('ui.view') }}
-                                            </a>
+                                            <div class="inline-flex items-center justify-end gap-2">
+                                                <a href="{{ route('devices.show', $device) }}"
+                                                   class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold text-cyan-700 bg-cyan-50 hover:bg-cyan-100 transition"
+                                                   title="{{ __('ui.view') }}">
+                                                    <i class="fa-solid fa-eye"></i> <span>{{ __('ui.view') }}</span>
+                                                </a>
+                                                <a href="{{ route('devices.edit', $device) }}"
+                                                   class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold text-amber-700 bg-amber-50 hover:bg-amber-100 transition"
+                                                   title="{{ __('ui.edit') }}">
+                                                    <i class="fa-solid fa-pen-to-square"></i> <span>{{ __('ui.edit') }}</span>
+                                                </a>
+                                                <form action="{{ route('devices.destroy', $device) }}" method="POST" onsubmit="return confirm('{{ __('ui.confirm_delete') }}')" class="inline">
+                                                    @csrf
+                                                    @method('DELETE')
+                                                    <button type="submit"
+                                                            class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold text-red-700 bg-red-50 hover:bg-red-100 transition"
+                                                            title="{{ __('ui.delete') }}">
+                                                        <i class="fa-solid fa-trash-can"></i> <span>{{ __('ui.delete') }}</span>
+                                                    </button>
+                                                </form>
+                                            </div>
                                         </td>
                                     </tr>
                                 @endforeach

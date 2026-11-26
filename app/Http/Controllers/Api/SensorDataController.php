@@ -35,9 +35,8 @@ class SensorDataController extends Controller
 
         $device = Device::where('device_code', $request->device_code)->first();
 
-        $reading = SensorReading::create([
+        $insertData = [
             'device_id'         => $device->id,
-            'env_temperature'   => $request->env_temperature,
             'water_temperature' => $request->water_temperature,
             'ph'                => $request->ph,
             'dissolved_oxygen'  => $request->dissolved_oxygen,
@@ -48,7 +47,13 @@ class SensorDataController extends Controller
             'tds_ec_mod'        => $request->tds_ec_mod,
             'orp_mv'            => $request->orp_mv,
             'reading_time'      => now(),
-        ]);
+        ];
+
+        if (\Illuminate\Support\Facades\Schema::hasColumn('sensor_readings', 'env_temperature')) {
+            $insertData['env_temperature'] = $request->env_temperature;
+        }
+
+        $reading = SensorReading::create($insertData);
 
         return response()->json([
             'status' => 'success',

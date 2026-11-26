@@ -3,21 +3,25 @@
 #include <OneWire.h>
 #include <DallasTemperature.h>
 #include <WiFi.h>
-#include <WiFiClientSecure.h>
-#include <HTTPClient.h>
+#include <PubSubClient.h>
 #include "ADS1X15.h"
 #include <SPI.h>
 #include <SD.h>
 #include "RTClib.h"
 
 // ==========================================
-// 1. KONFIGURASI WIFI & SERVER
+// 1. KONFIGURASI WIFI & MQTT BROKER
 // ==========================================
-const char* ssid = "inode-A002";
+const char* ssid     = "inode-A002";
 const char* password = "stasrg2024";
-// const char* ssid = "hotspott";
-// const char* password = "password";
-const char* serverName = "https://dev-aquaculture.stas-rg.com/api/sensor-data";
+
+// Konfigurasi MQTT Broker
+// Ganti dengan domain/IP server broker Anda (misal: "broker.emqx.io", "broker.hivemq.com", atau IP server lokal)
+const char* mqtt_server = "broker.emqx.io";
+const int   mqtt_port   = 1883;
+const char* mqtt_user   = ""; // Kosongkan jika tanpa username
+const char* mqtt_pass   = ""; // Kosongkan jika tanpa password
+const char* mqtt_topic  = "aquaculture/sensor-data";
 const char* device_code = "DEV-9TQZXJVL";
 
 // ==========================================
@@ -38,6 +42,9 @@ ADS1115 adsA(0x48);  // A0: Turb, A1: TDS Standalone, A2: pH
 ADS1115 adsB(0x49);  // A0: DO, A1: EC (inc TDSe), A2: ORP
 OneWire oneWire(SUHU_PIN);
 DallasTemperature sensors(&oneWire);
+
+WiFiClient espClient;
+PubSubClient mqttClient(espClient);
 
 // ==========================================
 // 3. DATA KALIBRASI (REFERENSI MASTER TERAKHIR)
@@ -61,7 +68,6 @@ const float ORP_OFFSET = 1.493;  // Offset yang sudah disesuaikan
 // ==========================================
 // 4. VARIABEL GLOBAL (VALUE & VOLT)
 // ==========================================
-// Semua parameter punya pasangan Volt-nya untuk mempermudah monitoring
 float suhuC;
 float phVal, phVolt;
 float doVal, doVolt;
@@ -72,17 +78,15 @@ float ntuVal, turbVolt;
 float orpVal, orpVolt;
 
 unsigned long lastLCDUpdate = 0;
-unsigned long lastWebSend = 0;
-unsigned long lastSDLog = 0;  // Timer khusus untuk SD Card
+unsigned long lastMQTTSend = 0;
+unsigned long lastSDLog = 0;
 unsigned long lastSensorRead = 0;
+unsigned long lastMqttReconnect = 0;
 int page = 0;
-
 
 // ================================================================
 // 5. FUNGSI FILTER DIGITAL (TRIMMED MEAN)
 // ================================================================
-// Fungsi ini mengambil 40 data, membuang nilai paling kacau (Min & Max),
-// baru kemudian merata-ratakan sisanya. Ini kunci agar EC/TDS tidak 0.
 double getAvgADC_Safe(ADS1115& ads, int pin) {
   int samples = 40;
   int arr[40];
@@ -90,10 +94,9 @@ double getAvgADC_Safe(ADS1115& ads, int pin) {
 
   for (int i = 0; i < samples; i++) {
     arr[i] = ads.readADC(pin);
-    delay(2);  // Delay singkat untuk stabilitas pembacaan ADS
+    delay(2);
   }
 
-  // Cari nilai minimum dan maksimum
   int maxVal = arr[0];
   int minVal = arr[0];
   for (int i = 1; i < samples; i++) {
@@ -102,15 +105,12 @@ double getAvgADC_Safe(ADS1115& ads, int pin) {
     amount += arr[i];
   }
 
-  // Buang satu nilai max dan satu nilai min dari total
   amount = amount - maxVal - minVal;
-
-  // Rata-rata dari 38 data sisa
   return (double)amount / (samples - 2);
 }
 
 // ================================================================
-// 6. FUNGSI KONEKSI WIFI
+// 6. FUNGSI KONEKSI WIFI & MQTT
 // ================================================================
 void connectWiFi() {
   Serial.println("\n[SYSTEM] Menghubungkan ke WiFi...");
@@ -122,7 +122,7 @@ void connectWiFi() {
   int timeout = 0;
   while (WiFi.status() != WL_CONNECTED && timeout < 20) {
     delay(500);
-    digitalWrite(LED_PIN, !digitalRead(LED_PIN));  // Blink LED saat mencari sinyal
+    digitalWrite(LED_PIN, !digitalRead(LED_PIN));
     Serial.print(".");
     timeout++;
   }
@@ -132,7 +132,7 @@ void connectWiFi() {
     Serial.print("[SYSTEM] IP Address: ");
     Serial.println(WiFi.localIP());
     lcd.clear();
-    lcd.print("STAS-RG ONLINE");
+    lcd.print("WiFi Connected  ");
   } else {
     Serial.println("\n[SYSTEM] WiFi Gagal Konek (Timeout)");
     lcd.clear();
@@ -140,45 +140,66 @@ void connectWiFi() {
   }
 }
 
+boolean connectMQTT() {
+  Serial.print("[MQTT] Menghubungkan ke broker: ");
+  Serial.println(mqtt_server);
+
+  String clientId = "ESP32-Aqua-" + String(device_code) + "-" + String(random(0xffff), HEX);
+  boolean connected = false;
+
+  if (strlen(mqtt_user) > 0) {
+    connected = mqttClient.connect(clientId.c_str(), mqtt_user, mqtt_pass);
+  } else {
+    connected = mqttClient.connect(clientId.c_str());
+  }
+
+  if (connected) {
+    Serial.println("[MQTT] Berhasil Terhubung ke Broker!");
+  } else {
+    Serial.print("[MQTT] Gagal terhubung, rc=");
+    Serial.println(mqttClient.state());
+  }
+
+  return connected;
+}
+
 // ================================================================
 // 7. SETUP UTAMA
 // ================================================================
 void setup() {
-  // 1. Inisialisasi Dasar
   Serial.begin(115200);
   pinMode(LED_PIN, OUTPUT);
 
-  // 2. Inisialisasi I2C (Harus paling awal sebelum modul I2C lain dipanggil)
+  // Inisialisasi I2C
   Wire.begin(I2C_SDA, I2C_SCL);
 
-  // 3. Inisialisasi LCD
+  // Inisialisasi LCD
   lcd.init();
   lcd.backlight();
   lcd.setCursor(0, 0);
   lcd.print("System Starting");
   delay(500);
 
-  // 4. Inisialisasi Sensor & ADC
-  sensors.begin(); // Sensor Suhu DS18B20
-  adsA.begin();    // ADS1115 Pertama
-  adsB.begin();    // ADS1115 Kedua
+  // Inisialisasi Sensor & ADC
+  sensors.begin();
+  adsA.begin();
+  adsB.begin();
 
-  // 5. Inisialisasi RTC
+  // Inisialisasi RTC
   if (!rtc.begin(&Wire)) {
     Serial.println("[ERROR] RTC Tidak Terdeteksi!");
     lcd.setCursor(0, 1); 
     lcd.print("RTC Error!      ");
   }
 
-  // 6. Inisialisasi SD Card & File Dataset
-  SPI.begin(SD_SCK, SD_MISO, SD_MOSI, SD_CS); // Remapping SPI untuk Heltec V3
+  // Inisialisasi SD Card & Dataset
+  SPI.begin(SD_SCK, SD_MISO, SD_MOSI, SD_CS);
   if (!SD.begin(SD_CS)) {
     Serial.println("[ERROR] SD Card Tidak Terdeteksi!");
     lcd.setCursor(0, 1); 
     lcd.print("SD Card Error!  ");
   } else {
     Serial.println("[OK] SD Card Siap.");
-    // Buat file dataset baru jika belum ada
     if (!SD.exists("/dataset_toksisitas.csv")) {
       File dataFile = SD.open("/dataset_toksisitas.csv", FILE_WRITE);
       if (dataFile) {
@@ -194,8 +215,17 @@ void setup() {
   lcd.setCursor(0, 0);
   lcd.print("Connecting WiFi.");
 
-  // 7. Jalankan Koneksi WiFi
+  // Koneksi WiFi
   connectWiFi();
+
+  // Konfigurasi MQTT
+  mqttClient.setServer(mqtt_server, mqtt_port);
+  // Buffer diperbesar ke 512 bytes agar muat JSON payload sensor
+  mqttClient.setBufferSize(512);
+
+  if (WiFi.status() == WL_CONNECTED) {
+    connectMQTT();
+  }
 
   delay(1500);
   lcd.clear();
@@ -209,12 +239,12 @@ void setup() {
 void readSuhu() {
   sensors.requestTemperatures();
   suhuC = sensors.getTempCByIndex(0);
-  if (suhuC < -50) suhuC = 25.0;  // Fail-safe jika kabel lepas
+  if (suhuC < -50) suhuC = 25.0;
 }
 
 // [2] SENSOR TURBIDITY (ADS_A Pin A0)
 void readTurbidity() {
-  adsA.setGain(0); // Gain 0: +/- 6.144V
+  adsA.setGain(0);
   delay(10);
   long sum = 0;
   for(int i = 0; i < 30; i++) { sum += adsA.readADC(0); delay(5); }
@@ -222,30 +252,23 @@ void readTurbidity() {
   
   float vCalc = turbVolt + (TURB_CLEAR_V_REF - TURB_REAL_V);
   
-  // Pagar untuk pembacaan air sangat bersih
   if (vCalc >= 4.30) {
     ntuVal = 0.0;
-  } 
-  // Pagar saat sensor diangkat ke udara (biasanya voltase drop ke 3.2V - 3.4V)
-  else if (turbVolt >= 3.20 && turbVolt <= 3.40) { 
+  } else if (turbVolt >= 3.20 && turbVolt <= 3.40) { 
     ntuVal = 0.0; 
-  } 
-  // RUMUS BARU: Sensitivitas bisa diatur
-  else {
+  } else {
     ntuVal = (TURB_CLEAR_V_REF - vCalc) * TURB_SENSITIVITY; 
   }
   
-  // Pastikan tidak ada nilai NTU yang minus
   if (ntuVal < 0) ntuVal = 0;
 }
 
 // [3] SENSOR PH (ADS_A Pin A2)
 void readPH() {
-  adsA.setGain(1);  // FIX: 1 = Gain +/- 4.096V
+  adsA.setGain(1);
   delay(20);
   phVolt = getAvgADC_Safe(adsA, 2) * 0.000125;
 
-  // Kompensasi Suhu: Slope pH berubah 0.003 unit per derajat dari 25C
   float compensationFactor = 0.03 * (suhuC - 25.0);
 
   if (phVolt > neutralVoltage) {
@@ -261,7 +284,7 @@ void readPH() {
 
 // [4] SENSOR TDS STANDALONE (ADS_A Pin A1)
 void readTDS_Standalone() {
-  adsA.setGain(1);  // FIX: 1 = Gain +/- 4.096V
+  adsA.setGain(1);
   delay(10);
   tdsStdVolt = getAvgADC_Safe(adsA, 1) * 0.000125;
 
@@ -272,11 +295,10 @@ void readTDS_Standalone() {
 
 // [5] SENSOR DO (ADS_B Pin A0)
 void readDO() {
-  adsB.setGain(1);  // FIX: 1 = Gain +/- 4.096V
+  adsB.setGain(1);
   delay(20);
   doVolt = getAvgADC_Safe(adsB, 0) * 0.000125;
 
-  // Tabel sederhana saturasi oksigen berdasarkan suhu (mg/L)
   float doSaturation;
   if (suhuC < 22) doSaturation = 8.7;
   else if (suhuC < 27) doSaturation = 8.2;
@@ -288,37 +310,33 @@ void readDO() {
 
 // [6] SENSOR EC & TDS DARI EC (ADS_B Pin A1)
 void readEC() {
-  adsB.setGain(1);  // FIX: 1 = Gain +/- 4.096V
+  adsB.setGain(1);
   delay(10);
   ecVolt = getAvgADC_Safe(adsB, 1) * 0.000125;
-  tdsECVolt = ecVolt;  // Voltase sama karena satu jalur
+  tdsECVolt = ecVolt;
 
   float comp = 1.0 + 0.02 * (suhuC - 25.0);
   float vFinal = ecVolt / comp;
 
-  // Rumus TDS dari modul EC
   tdsEC = (133.42 * pow(vFinal, 3) - 255.86 * pow(vFinal, 2) + 857.39 * vFinal) * 0.5 * K_VALUE_EC;
-  ecVal = tdsEC * 2.0;  // Konversi TDS ke EC
+  ecVal = tdsEC * 2.0;
 }
 
 // [7] SENSOR ORP (ADS_B Pin A2 - MENGGUNAKAN MODUL PH)
 void readORP() {
-  adsB.setGain(1);  // FIX: 1 = Gain +/- 4.096V
+  adsB.setGain(1);
   delay(10);
   orpVolt = getAvgADC_Safe(adsB, 2) * 0.000125;
-
-  // FIXED: Rumus dibalik karena modul pH bersifat Inverting untuk ORP
-  // (ORP_OFFSET - orpVolt) membuat nilai naik saat tegangan turun
   orpVal = (orpVolt - ORP_OFFSET) * 1000.0;
 }
 
 // ================================================================
-// 9. SERIAL MONITORING (ONE FUNCTION)
+// 9. SERIAL MONITORING
 // ================================================================
 void serialMonitoring() {
-  // Menampilkan semua parameter dalam satu baris, ditambah voltase khusus Turbidity
-  Serial.printf("Suhu:%.1f | pH:%.2f | DO:%.2f | Turb:%.1f(%.2fV) | EC:%.0f | TDSe:%.0f | TDSs:%.0f | ORP:%.0f\n", 
-                suhuC, phVal, doVal, ntuVal, turbVolt, ecVal, tdsEC, tdsStdVal, orpVal); 
+  Serial.printf("Suhu:%.1f | pH:%.2f | DO:%.2f | Turb:%.1f(%.2fV) | EC:%.0f | TDSe:%.0f | TDSs:%.0f | ORP:%.0f | MQTT:%s\n", 
+                suhuC, phVal, doVal, ntuVal, turbVolt, ecVal, tdsEC, tdsStdVal, orpVal,
+                mqttClient.connected() ? "CONNECTED" : "DISCONNECTED"); 
 }
 
 // ================================================================
@@ -371,61 +389,61 @@ void updateLCD() {
       lcd.print(orpVal, 0);
       lcd.print(" V:");
       lcd.print(orpVolt, 2);
-      // Di sini kita tampilkan Voltase TDS Standalone (tdsStdVolt)
       lcd.setCursor(11, 0);
       lcd.print("V:");
       lcd.print(tdsStdVolt, 1);
       page = 4;
       break;
 
-    case 4:  // Page 5: Status WiFi
-      lcd.print("WiFi: ");
-      lcd.print(WiFi.status() == WL_CONNECTED ? "ON" : "OFF");
+    case 4:  // Page 5: Status Jaringan
+      lcd.print("WiFi:");
+      lcd.print(WiFi.status() == WL_CONNECTED ? "ON " : "OFF");
+      lcd.print(" MQ:");
+      lcd.print(mqttClient.connected() ? "ON " : "OFF");
       lcd.setCursor(0, 1);
-      lcd.print("STAS-RG SENDING");
+      lcd.print("STAS-RG ONLINE  ");
       page = 0;
       break;
   }
 }
 
-// ===========================================================
-// 11. FUNGSI KIRIM DATA KE WEB LARAVEL
-// ===========================================================oke
-void sendToLaravel() {
-  if (WiFi.status() == WL_CONNECTED) {
-    WiFiClientSecure client;
-    client.setInsecure();
+// ================================================================
+// 11. FUNGSI KIRIM DATA VIA MQTT (PENGGANTI HTTP)
+// ================================================================
+void sendToMQTT() {
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("[MQTT] WiFi terputus. Batal kirim.");
+    return;
+  }
 
-    HTTPClient http;
-    http.begin(client, serverName);
-    http.addHeader("Content-Type", "application/json");
-    http.addHeader("User-Agent", "ESP32-STAS-RG");
-
-    String payload = "{\"device_code\":\"" + String(device_code) + "\",";
-    payload += "\"env_temperature\":0.00,";
-    payload += "\"water_temperature\":" + String(suhuC, 2) + ",";
-    payload += "\"ph\":" + String(phVal, 2) + ",";
-    payload += "\"dissolved_oxygen\":" + String(doVal, 2) + ",";
-    payload += "\"turbidity_ntu\":" + String(ntuVal, 2) + ",";
-    payload += "\"ec_s_m\":" + String(ecVal, 0) + ",";
-
-    // TDS dari modul Standalone
-    payload += "\"tds_ppm\":" + String(tdsStdVal, 0) + ",";
-
-    // TDS hasil perhitungan dari modul EC
-    payload += "\"tds_ec_mod\":" + String(tdsEC, 0) + ",";
-
-    payload += "\"orp_mv\":" + String(orpVal, 2) + ",";
-    payload += "\"risk_level\":0.00}";
-
-    int httpResponseCode = http.POST(payload);
-
-    if (httpResponseCode > 0) {
-      Serial.printf("[WEB] Berhasil! Respon: %d\n", httpResponseCode);
-    } else {
-      Serial.printf("[WEB] Error! Kode: %d\n", httpResponseCode);
+  if (!mqttClient.connected()) {
+    Serial.println("[MQTT] Belum terhubung ke broker. Mencoba sambung...");
+    if (!connectMQTT()) {
+      return;
     }
-    http.end();
+  }
+
+  // Siapkan format JSON persis sesuai kebutuhan database & web Laravel
+  String payload = "{";
+  payload += "\"device_code\":\"" + String(device_code) + "\",";
+  payload += "\"env_temperature\":0.00,";
+  payload += "\"water_temperature\":" + String(suhuC, 2) + ",";
+  payload += "\"ph\":" + String(phVal, 2) + ",";
+  payload += "\"dissolved_oxygen\":" + String(doVal, 2) + ",";
+  payload += "\"turbidity_ntu\":" + String(ntuVal, 2) + ",";
+  payload += "\"ec_s_m\":" + String(ecVal, 0) + ",";
+  payload += "\"tds_ppm\":" + String(tdsStdVal, 0) + ",";
+  payload += "\"tds_ec_mod\":" + String(tdsEC, 0) + ",";
+  payload += "\"orp_mv\":" + String(orpVal, 2) + ",";
+  payload += "\"risk_level\":0.00";
+  payload += "}";
+
+  boolean published = mqttClient.publish(mqtt_topic, payload.c_str());
+
+  if (published) {
+    Serial.printf("[MQTT] Berhasil Publish ke [%s]!\n[MQTT] Payload: %s\n", mqtt_topic, payload.c_str());
+  } else {
+    Serial.println("[MQTT] Gagal publish data! Periksa koneksi broker atau ukuran buffer.");
   }
 }
 
@@ -433,44 +451,38 @@ void sendToLaravel() {
 // 11.5 FUNGSI DATA LOGGER SD CARD (ML DATASET FORMAT)
 // ================================================================
 void logToSD_Full() {
-  // PASTIKAN NAMA FILE SAMA DENGAN DI VOID SETUP!
   File dataFile = SD.open("/dataset_toksisitas.csv", FILE_APPEND);
 
   if (dataFile) {
     DateTime now = rtc.now();
 
-    // Siapkan String Tanggal & Waktu
     char dateStr[12];
     sprintf(dateStr, "%04d/%02d/%02d", now.year(), now.month(), now.day());
 
     char timeStr[10];
     sprintf(timeStr, "%02d:%02d:%02d", now.hour(), now.minute(), now.second());
 
-    // ---------------------------------------------------------
-    // BARIS 1: Menyimpan Nilai Aktual (VALUE)
-    // ---------------------------------------------------------
+    // BARIS 1: VALUE
     dataFile.printf("%s,%s,VALUE,", dateStr, timeStr);
-    dataFile.print(suhuC, 2);     dataFile.print(","); // Suhu (2 desimal)
-    dataFile.print(phVal, 2);     dataFile.print(","); // pH (2 desimal)
-    dataFile.print(doVal, 2);     dataFile.print(","); // DO (2 desimal)
-    dataFile.print(ntuVal, 2);    dataFile.print(","); // Turbidity (2 desimal)
-    dataFile.print(ecVal, 0);     dataFile.print(","); // EC (tanpa desimal)
-    dataFile.print(tdsEC, 0);     dataFile.print(","); // TDS dari EC (tanpa desimal)
-    dataFile.print(tdsStdVal, 0); dataFile.print(","); // TDS Standalone (tanpa desimal)
-    dataFile.println(orpVal, 0);                       // ORP (Diakhiri println untuk enter)
+    dataFile.print(suhuC, 2);     dataFile.print(",");
+    dataFile.print(phVal, 2);     dataFile.print(",");
+    dataFile.print(doVal, 2);     dataFile.print(",");
+    dataFile.print(ntuVal, 2);    dataFile.print(",");
+    dataFile.print(ecVal, 0);     dataFile.print(",");
+    dataFile.print(tdsEC, 0);     dataFile.print(",");
+    dataFile.print(tdsStdVal, 0); dataFile.print(",");
+    dataFile.println(orpVal, 0);
 
-    // ---------------------------------------------------------
-    // BARIS 2: Menyimpan Nilai Tegangan ADC (VOLT)
-    // ---------------------------------------------------------
+    // BARIS 2: VOLT
     dataFile.printf("%s,%s,VOLT,", dateStr, timeStr);
-    dataFile.print("0.00,");                            // Suhu DS18B20 digital (tanpa voltase ADC)
-    dataFile.print(phVolt, 3);     dataFile.print(","); // Voltase pH (3 desimal)
-    dataFile.print(doVolt, 3);     dataFile.print(","); // Voltase DO (3 desimal)
-    dataFile.print(turbVolt, 3);   dataFile.print(","); // Voltase Turbidity (3 desimal)
-    dataFile.print(ecVolt, 3);     dataFile.print(","); // Voltase EC (3 desimal)
-    dataFile.print(ecVolt, 3);     dataFile.print(","); // Voltase TDS dari EC disamakan
-    dataFile.print(tdsStdVolt, 3); dataFile.print(","); // Voltase TDS Standalone (3 desimal)
-    dataFile.println(orpVolt, 3);                       // Voltase ORP (Diakhiri println)
+    dataFile.print("0.00,");
+    dataFile.print(phVolt, 3);     dataFile.print(",");
+    dataFile.print(doVolt, 3);     dataFile.print(",");
+    dataFile.print(turbVolt, 3);   dataFile.print(",");
+    dataFile.print(ecVolt, 3);     dataFile.print(",");
+    dataFile.print(ecVolt, 3);     dataFile.print(",");
+    dataFile.print(tdsStdVolt, 3); dataFile.print(",");
+    dataFile.println(orpVolt, 3);
 
     dataFile.close();
     Serial.println("[SD CARD] 2 Baris (Value & Volt) berhasil masuk ke dataset_toksisitas.csv!");
@@ -483,8 +495,25 @@ void logToSD_Full() {
 // 12. MAIN LOOP
 // ======================================================
 void loop() {
-  // 1. Baca Sensor (Tiap 1 Detik biar pembacaan ADC stabil & tidak loncat)
-  if (millis() - lastSensorRead >= 1000) {
+  unsigned long currentMillis = millis();
+
+  // 0. Penanganan Koneksi MQTT & WiFi (Non-Blocking)
+  if (WiFi.status() == WL_CONNECTED) {
+    if (!mqttClient.connected()) {
+      if (currentMillis - lastMqttReconnect >= 5000) {
+        lastMqttReconnect = currentMillis;
+        connectMQTT();
+      }
+    } else {
+      mqttClient.loop();
+    }
+  } else {
+    // Jika WiFi terputus, coba reconnect tanpa hang
+    WiFi.reconnect();
+  }
+
+  // 1. Baca Sensor (Tiap 1 Detik)
+  if (currentMillis - lastSensorRead >= 1000) {
     readSuhu();
     readTurbidity();
     readPH();
@@ -492,34 +521,26 @@ void loop() {
     readDO();
     readEC();
     readORP();
-    lastSensorRead = millis();
+    lastSensorRead = currentMillis;
   }
 
   // 2. Update LCD & Serial Monitor (Tiap 2.5 Detik)
-  if (millis() - lastLCDUpdate >= 2500) {
+  if (currentMillis - lastLCDUpdate >= 2500) {
     serialMonitoring();
     updateLCD();
-    lastLCDUpdate = millis();
-    digitalWrite(LED_PIN, !digitalRead(LED_PIN));  // Indikator kedip
+    lastLCDUpdate = currentMillis;
+    digitalWrite(LED_PIN, !digitalRead(LED_PIN));
   }
 
-  // 3. Kirim ke Web Laravel (Tiap 15 Detik)
-  if (millis() - lastWebSend >= 15000) {
-    // Cek koneksi WiFi sebelum maksa ngirim data
-    if (WiFi.status() == WL_CONNECTED) {
-      sendToLaravel();
-    } else {
-      Serial.println("[WIFI] Koneksi terputus! Mencoba nyambung ulang...");
-      WiFi.reconnect(); // Auto reconnect tanpa bikin sistem macet
-      lcd.setCursor(15, 0); // Opsional: Kasih tanda 'X' di pojok LCD kalau WiFi putus
-      lcd.print("X");
-    }
-    lastWebSend = millis();
+  // 3. Kirim ke MQTT Broker (Tiap 15 Detik)
+  if (currentMillis - lastMQTTSend >= 15000) {
+    sendToMQTT();
+    lastMQTTSend = currentMillis;
   }
 
   // 4. Log ke SD Card (Tiap 60 Detik / 1 Menit)
-  if (millis() - lastSDLog >= 60000) {
+  if (currentMillis - lastSDLog >= 60000) {
     logToSD_Full();
-    lastSDLog = millis();
+    lastSDLog = currentMillis;
   }
 }

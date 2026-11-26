@@ -234,9 +234,25 @@
                             value="{{ old('name') }}"
                             required
                             autofocus
-                            placeholder="e.g. Buoy A1"
+                            placeholder="Contoh: Tambak Heltec 1"
                         >
                         <x-input-error :messages="$errors->get('name')" class="dc-hint" />
+                    </div>
+
+                    <div class="dc-field">
+                        <label class="dc-label" for="device_code">
+                            {{ __('ui.device_code') }} <span class="text-slate-400 font-normal lowercase">(opsional)</span>
+                        </label>
+                        <input
+                            id="device_code"
+                            class="dc-input font-mono uppercase"
+                            type="text"
+                            name="device_code"
+                            value="{{ old('device_code') }}"
+                            placeholder="Contoh: DEV-9TQZXJVL (kosongkan untuk buat otomatis)"
+                        >
+                        <span class="dc-hint">Jika kamu sudah punya kode perangkat di ESP32 (misal: DEV-9TQZXJVL), masukkan di sini. Atau kosongkan agar dibuatkan otomatis.</span>
+                        <x-input-error :messages="$errors->get('device_code')" class="dc-hint" />
                     </div>
 
                     <div class="dc-field">
